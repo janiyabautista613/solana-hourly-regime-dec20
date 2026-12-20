@@ -33,7 +33,7 @@ import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.
 const MAX_SLIPPAGE_BPS = 120;
 const REBALANCE_BARS = 24;
 const REGIME_CHECK_BARS = 12;
-const MAX_TARGET_WEIGHT = 0.24;
+const MAX_TARGET_WEIGHT = 0.235;
 const MAJORS = ['SOL', 'JITOSOL', 'WETH'];
 
 const closes = new Map<string, number[]>();
@@ -166,7 +166,7 @@ function buyOrders(state: BarsState, weights: Map<string, number>, thresholdUsd:
   const scale = totalWant > cashUsd ? cashUsd / totalWant : 1;
   const orders: OrderInput[] = [];
   for (const { symbol, usd } of wants) {
-    const roomUsd = (Number(state.weightRoom(symbol)) / 1e6) * 0.98;
+    const roomUsd = (Number(state.weightRoom(symbol)) / 1e6) * 0.92;
     const spend = Math.min(usd * scale, roomUsd);
     if (spend >= Math.max(minNotional, 25)) {
       orders.push({
