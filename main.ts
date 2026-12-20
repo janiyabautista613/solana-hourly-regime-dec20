@@ -1,33 +1,38 @@
 // SPDX-License-Identifier: MIT
-// Hourly Solana regime bot (make.fun bars-replay/v1).
+// Hourly Solana regime + momentum bot (make.fun bars-replay/v1).
 //
-// Idea, in one paragraph: over a 72-hour long-only window the biggest lever is not which of
-// seven highly-correlated Solana assets you pick, it is how much of the book is invested at
-// all. Buy-and-hold is 100% invested the whole window, so it wins big in a rally and bleeds
-// in a slide. This bot keeps a near-equal-weight book (equal weight rebalanced is itself a
-// mild contrarian harvester) but scales total exposure by a majors-led trend regime:
-// full exposure when the liquid majors (SOL/JITOSOL/WETH) are trending up on both a 24h
-// return and a 6h/24h moving-average test, ~45% when both tests fail, in between when they
-// disagree. A small cross-sectional tilt overweights recent laggards (hourly crypto
-// cross-sections mean-revert more than they trend at 6-24h horizons, and the tilt is kept
-// deliberately small so turnover stays cheap), and a low-volatility tilt is added when
-// risk-off. Rebalances happen every 12 bars, or after 6 bars if the regime exposure has
-// moved a lot, and only for positions at least ~1.2% of equity away from target, because
-// a round trip costs roughly 30-60 bps (10 bps fee + 5 bps slippage + pool impact) and
-// churn is the easiest way to lose to buy-and-hold. A drawdown guard cuts exposure if the
-// book falls 7-10% from its peak, well inside the 25% guardrail.
+// Design, from the structure of the game: seven highly correlated Solana assets, $10k
+// paper capital, 72 hourly bars, long only, 25% max weight per symbol, orders filled at
+// the next bar's open, and a prize only for beating equal-weight buy-and-hold (100%
+// invested from the first bar). Two levers matter most:
+//   1. Exposure. Buy-and-hold bleeds through a slide and wins a rally by construction.
+//      This bot scales total exposure by a majors-led trend regime (SOL/JITOSOL/WETH:
+//      24h return and 6h/24h moving-average tests): 100% when both point up, ~45% when
+//      both point down, 75% when they disagree. With no warm-up history it waits for
+//      the first 24 bars before entering at all — entering blind at bar 0 is just
+//      buy-and-hold with extra fees, while 24 bars of tape reveal both the regime and
+//      which assets are leading. With a warm-up it enters on the first scored bar.
+//   2. Selection. Within the exposure budget, weights tilt toward risk-adjusted
+//      12-24h momentum leaders (z-scored across the universe, minus a small penalty
+//      for a vertical last 3 hours), capped at 24% per symbol. The tilt is strong
+//      enough to concentrate on leaders but never drops a symbol to zero, so a
+//      rotation is a trim/add, not a full exit/entry.
+// Turnover is deliberately low: rebalances every 24 bars (plus an early one if the
+// regime exposure jumps by 30+ points or drawdown passes 10%), only for positions at
+// least ~1.2% of equity from target. A round trip costs roughly 30-60 bps (10 bps fee
+// + 5 bps slippage + pool impact), so churn is the easiest way to lose to buy-and-hold.
+// A drawdown guard cuts exposure at 7-10% below peak, well inside the 25% guardrail.
 //
-// Protocol notes: orders decided on a batch fill at the next bar's open (latency 1), and
-// sell proceeds only land then, so a rebalance that needs sells sends the sells first and
-// the buys on the following batch. Targets are capped at 24% (under the 25% weight cap,
-// leaving room for the fill bar to move) and buys are capped by cash and weight room.
-// Everything is deterministic: no clock, no randomness, stable symbol order.
+// Protocol notes: sell proceeds land at the next open and cannot fund same-batch buys,
+// so a rebalance needing sells sends sells first and buys on the following batch, sized
+// from cash on hand and weight room. Warm-up bars are read for history, never traded.
+// Deterministic: no clock, no randomness, stable symbol order.
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
 const MAX_SLIPPAGE_BPS = 120;
-const REBALANCE_BARS = 12;
-const REGIME_CHECK_BARS = 6;
+const REBALANCE_BARS = 24;
+const REGIME_CHECK_BARS = 12;
 const MAX_TARGET_WEIGHT = 0.24;
 const MAJORS = ['SOL', 'JITOSOL', 'WETH'];
 
@@ -37,6 +42,7 @@ let lastExposure = -1;
 let peakEquity = 0n;
 let tradesSent = 0;
 let pendingTarget: Map<string, number> | null = null;
+let sawWarmupHistory = false;
 
 const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
 const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
@@ -48,7 +54,7 @@ const median = (xs: number[]) => {
 
 interface Features {
   r3: number;
-  r6: number;
+  r12: number;
   r24: number;
   maRatio: number;
   vol: number;
@@ -64,45 +70,41 @@ function features(symbol: string): Features {
   const m = mean(lr);
   const vol = lr.length > 2 ? Math.sqrt(mean(lr.map((x) => (x - m) ** 2))) : 0.008;
   const ma24 = ma(24);
-  return { r3: ret(3), r6: ret(6), r24: ret(24), maRatio: ma24 > 0 ? ma(6) / ma24 - 1 : 0, vol };
+  return { r3: ret(3), r12: ret(12), r24: ret(24), maRatio: ma24 > 0 ? ma(6) / ma24 - 1 : 0, vol };
 }
 
 /** Target weights (fractions of equity) plus the exposure they sum to. */
 function targetWeights(state: BarsState, drawdown: number): { weights: Map<string, number>; exposure: number } {
   const symbols = state.hello.symbols.map((s) => s.symbol).filter((s) => state.close(s) !== null);
   const f = new Map(symbols.map((s) => [s, features(s)]));
-  const history = Math.max(0, ...symbols.map((s) => (closes.get(s) ?? []).length));
 
-  let exposure: number;
-  if (history < 25) {
-    // No (or short) warm-up: get mostly invested immediately so a rally is not missed,
-    // but keep a cash buffer until the 24h trend tests have data.
-    exposure = history < 7 ? 0.85 : 0.9;
-  } else {
-    const majors = MAJORS.filter((s) => f.has(s));
-    const leaders = majors.length ? majors : symbols;
-    const majorsR24 = mean(leaders.map((s) => f.get(s)!.r24));
-    const majorsMa = mean(leaders.map((s) => f.get(s)!.maRatio));
-    const breadth = symbols.filter((s) => f.get(s)!.r24 > 0).length / Math.max(1, symbols.length);
-    const upTests = (majorsR24 > 0 ? 1 : 0) + (majorsMa > 0 ? 1 : 0);
-    exposure = [0.45, 0.75, 1.0][upTests]!;
-    if (breadth >= 5 / 7 && upTests >= 1) exposure = Math.min(1, exposure + 0.1);
-    if (breadth <= 1 / 7) exposure *= 0.85;
-    if (median(symbols.map((s) => f.get(s)!.vol)) > 0.016) exposure *= 0.8;
-  }
+  const majors = MAJORS.filter((s) => f.has(s));
+  const leaders = majors.length ? majors : symbols;
+  const majorsR24 = mean(leaders.map((s) => f.get(s)!.r24));
+  const majorsMa = mean(leaders.map((s) => f.get(s)!.maRatio));
+  const breadth = symbols.filter((s) => f.get(s)!.r24 > 0).length / Math.max(1, symbols.length);
+  const upTests = (majorsR24 > 0 ? 1 : 0) + (majorsMa > 0 ? 1 : 0);
+  let exposure = [0.45, 0.75, 1.0][upTests]!;
+  if (breadth >= 5 / 7 && upTests >= 1) exposure = Math.min(1, exposure + 0.1);
+  if (breadth <= 1 / 7) exposure *= 0.85;
+  if (median(symbols.map((s) => f.get(s)!.vol)) > 0.016) exposure *= 0.8;
   if (drawdown > 0.1) exposure = Math.min(exposure, 0.35);
   else if (drawdown > 0.07) exposure = Math.min(exposure, 0.55);
 
-  // Cross-sectional tilt: overweight laggards, underweight extended names. Scores are
-  // z-scored across the universe so the tilt size is comparable in calm and wild tapes.
-  const rawScore = new Map(symbols.map((s) => [s, -(0.55 * f.get(s)!.r6 + 0.45 * f.get(s)!.r24)]));
+  // Momentum score: risk-adjusted 12/24h strength, small penalty for a vertical 3h.
+  const rawScore = new Map(
+    symbols.map((s) => {
+      const x = f.get(s)!;
+      return [s, (0.6 * x.r12 + 0.4 * x.r24) / (x.vol * 4 + 1e-9) - 0.3 * (x.r3 / (x.vol * 1.7 + 1e-9))];
+    }),
+  );
   const scoreMean = mean([...rawScore.values()]);
   const scoreSd = Math.sqrt(mean([...rawScore.values()].map((x) => (x - scoreMean) ** 2))) || 1;
   const medVol = median(symbols.map((s) => f.get(s)!.vol));
   const raw = new Map<string, number>();
   for (const s of symbols) {
     const z = clamp((rawScore.get(s)! - scoreMean) / scoreSd, -2, 2);
-    let w = Math.exp(0.18 * z);
+    let w = Math.exp(0.55 * z);
     if (exposure < 0.6) w *= Math.exp(clamp(-8 * (f.get(s)!.vol - medVol), -0.25, 0.25));
     raw.set(s, w);
   }
@@ -121,11 +123,7 @@ function targetWeights(state: BarsState, drawdown: number): { weights: Map<strin
       const give = Math.min(want, room);
       weights.set(s, weights.get(s)! + give);
       spent += give;
-      if (want > room + 1e-9) {
-        // capped; leave the active set
-      } else {
-        next.push(s);
-      }
+      if (want <= room + 1e-9) next.push(s);
     }
     remaining -= spent;
     if (next.length === active.length) break;
@@ -189,7 +187,11 @@ await runBars({
       list.push(Number(BigInt(bar.c)));
       closes.set(bar.symbol, list);
     }
-    if (state.warmingUp) return [];
+    if (state.warmingUp) {
+      if (batch.seq >= 24) sawWarmupHistory = true;
+      return [];
+    }
+    if (state.warmupBars >= 25) sawWarmupHistory = true;
     if (state.equity > peakEquity) peakEquity = state.equity;
     const drawdown = peakEquity > 0n ? 1 - Number(state.equity) / Number(peakEquity) : 0;
     const scored = batch.seq - state.warmupBars;
@@ -198,10 +200,13 @@ await runBars({
     if (pendingTarget) {
       const weights = pendingTarget;
       pendingTarget = null;
-      const orders = scored >= 68 ? [] : buyOrders(state, weights, Math.max(60, equityUsd * 0.006));
+      const orders = buyOrders(state, weights, Math.max(60, equityUsd * 0.006));
       tradesSent += orders.length;
       return orders;
     }
+
+    // Without warm-up history, wait for 24 bars of tape before the first entry.
+    if (!sawWarmupHistory && lastTradeScored < 0 && scored < 24) return [];
 
     const { weights, exposure } = targetWeights(state, drawdown);
     const sinceTrade = scored - lastTradeScored;
@@ -213,7 +218,6 @@ await runBars({
       (drawdown > 0.1 && sinceTrade >= REGIME_CHECK_BARS);
     if (!due) return [];
 
-    // Late in a 72-bar window, stop opening new risk; existing positions flatten at the end.
     const threshold = Math.max(120, equityUsd * 0.012);
     const sells = sellOrders(state, weights, threshold);
     lastTradeScored = scored;
@@ -223,10 +227,10 @@ await runBars({
       tradesSent += sells.length;
       return sells.slice(0, state.hello.caps.max_orders_per_bar);
     }
-    const orders = scored >= 68 ? [] : buyOrders(state, weights, threshold);
+    const orders = buyOrders(state, weights, threshold);
     tradesSent += orders.length;
     // Guardrail insurance: if somehow fewer than 8 trades have been sent by bar 54
-    // (e.g. fills were rejected), force a small rotation next check.
+    // (e.g. fills were rejected), force another rebalance at the next check.
     if (scored >= 54 && tradesSent < 8) lastTradeScored = scored - REBALANCE_BARS;
     return orders;
   },
