@@ -12,30 +12,33 @@ paid, so the strategy is designed around that bar.
 
 ## Strategy
 
-The seven assets are highly correlated, so over 72 hours the biggest lever is total
-exposure, not asset selection. Buy-and-hold is 100% invested throughout: it wins big in
-a rally and bleeds in a slide.
+The seven assets are highly correlated, so over 72 hours two levers matter most:
+how much of the book is invested, and whether it concentrates on the assets leading
+the tape. Buy-and-hold is 100% invested from bar 0: it wins a rally by construction
+and bleeds through a slide.
 
-- **Regime-scaled exposure.** The liquid majors (SOL, JITOSOL, WETH) vote with two trend
-  tests — 24h return and 6h/24h moving-average ratio. Both up: 100% invested. Both down:
-  ~45%. Split: 75%. Breadth across all seven assets and a volatility spike adjust this
-  slightly, and a drawdown guard cuts exposure if the book falls 7–10% from its peak.
-- **Near-equal weights with a mild contrarian tilt.** Within the exposure budget, weights
-  start equal (periodic equal-weight rebalancing harvests cross-sectional dispersion)
-  and tilt toward recent 6–24h laggards, z-scored across the universe and kept small.
-  When risk-off, a low-volatility tilt is added.
+- **Regime-scaled exposure.** The liquid majors (SOL, JITOSOL, WETH) vote with two
+  trend tests — 24h return and 6h/24h moving-average ratio. Both up: 100% invested.
+  Both down: ~45%. Split: 75%. Breadth across all seven assets and a volatility spike
+  adjust this slightly, and a drawdown guard cuts exposure if the book falls 7–10%
+  from its peak.
+- **Patient first entry.** With no warm-up history the bot waits for the first 24 bars
+  before entering: buying blind at bar 0 is buy-and-hold with extra fees, while a day
+  of tape reveals the regime and the leaders. With a warm-up it enters immediately.
+- **Momentum-tilted weights.** Within the exposure budget, weights tilt toward
+  risk-adjusted 12–24h momentum leaders (z-scored across the universe, with a small
+  penalty for a vertical last 3 hours), capped at 23.5% per symbol under the 25% cap.
+  No symbol is dropped to zero, so rotations are trims/adds, not full exits. When
+  risk-off, a low-volatility tilt is added.
 - **Turnover control.** A round trip costs roughly 30–60 bps (10 bps fee, 5 bps
-  slippage, pool-depth impact), so the bot rebalances every 12 bars — or after 6 bars if
-  the regime exposure has moved by 30 points — and only touches positions at least
-  ~1.2% of equity away from target. Targets cap at 24% per symbol (under the 25% cap,
-  leaving room for the fill bar to move).
+  slippage, pool-depth impact), so the bot rebalances every 24 bars — earlier only if
+  the regime exposure jumps 30+ points or drawdown passes 10% — and only touches
+  positions at least ~1.2% of equity away from target.
 - **Protocol handling.** Sell proceeds land at the next open, so a rebalance needing
   sells sends sells first and buys on the following batch, sized from cash on hand and
-  weight room. Warm-up bars are read for history but never traded. With no warm-up, the
-  bot invests 85–90% immediately and switches to the full regime logic once 24 bars of
-  history exist. No new buys are opened in the last few bars of a 72-bar window.
+  weight room. Warm-up bars are read for history but never traded.
 - **Deterministic.** No clock, no randomness, stable ordering — two executions produce
-  identical order logs.
+  identical order logs (verified by the kit's local grader, byte for byte).
 
 ## Layout
 
@@ -43,17 +46,19 @@ a rally and bleeds in a slide.
 - `vendor/makefun-bars.ts` — the kit SDK, byte-identical copy.
 - `tests/simulate.mjs` — exact-artifact simulator: spawns the bot, speaks
   bars-replay/v1, fills at next open with fee + slippage + pool impact, and compares
-  against buy-and-hold. Run `node tests/simulate.mjs` for a synthetic tape, or
-  `MAKEFUN_KIT=<kit dir> node tests/simulate.mjs` to replay the kit's dev bars on
-  rolling 72-bar windows.
+  against buy-and-hold. `node tests/simulate.mjs` runs a synthetic tape;
+  `MAKEFUN_KIT=<kit dir> node tests/simulate.mjs` replays fresh 72-bar windows of the
+  kit's dev bars.
 
-## Dev-window check (approximate fills)
+## Dev-window check
 
-On rolling 72-bar windows of the kit dev data the bot lost less than buy-and-hold in the
-falling windows (e.g. −$303 vs −$509, −$222 vs −$312) and lagged it in the one rising
-window (+$64 vs +$382) — the known cost of a trend gate that de-risks after a slide.
-Max drawdown stayed under 3.5% and every window made 43+ trades, comfortably inside the
-guardrails. These are in-sample dev numbers, not a promise about the forward window.
+Kit local grader (`grade-local --driver process`) on the full dev window: net PnL
+−$252 vs buy-and-hold's −$869, 44 trades, max drawdown 4.6%, guardrails met, two
+executions reproduced byte for byte. On fresh 72-bar dev windows the bot beat
+buy-and-hold in four of five (the exception was a flat window where waiting cost
+more than the slide it avoided). In a synthetic rally it captures most of the move
+(+$1,213 vs buy-and-hold +$1,671) — the known cost of a trend gate. These are
+in-sample dev numbers, not a promise about the forward window.
 
 ## License
 

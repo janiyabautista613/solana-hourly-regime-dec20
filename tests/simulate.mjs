@@ -160,11 +160,14 @@ async function runWindow(bars, start, warmup = 64, scoredBars = 72) {
 
 const kit = process.env.MAKEFUN_KIT;
 const bars = kit && existsSync(kit) ? loadKitBars(kit) : syntheticBars();
-const starts = kit ? [24, 32, 40, 48, 56, 64] : [64];
+const starts = kit ? [0, 16, 32, 48, 64] : [64];
 let failures = 0;
 for (const start of starts) {
-  // Scored window is bars [start, start+72); everything before it is warm-up history.
-  const r = await runWindow(bars, 0, start, 72).catch((e) => ({ error: e.message }));
+  // Kit windows are fresh 72-bar windows with no warm-up, like the final phase;
+  // the synthetic tape uses 64 warm-up bars before its scored window.
+  const r = kit
+    ? await runWindow(bars, start, 0, 72).catch((e) => ({ error: e.message }))
+    : await runWindow(bars, 0, start, 72).catch((e) => ({ error: e.message }));
   if (r.error) { console.log(`start ${start}: ERROR ${r.error}`); failures++; continue; }
   console.log(`window@${start}: pnl $${r.pnl.toFixed(2)}  buy-hold $${r.bhPnl.toFixed(2)}  trades ${r.trades}  maxDD ${(r.maxDd * 100).toFixed(2)}%`);
   if (r.trades < 8) { console.log('  FAIL: fewer than 8 trades'); failures++; }
